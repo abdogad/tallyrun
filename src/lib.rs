@@ -366,6 +366,81 @@ fn cpu_backstop_timeout(remaining_ms: u64, cores: u64) -> Duration {
     Duration::from_millis(remaining_ms / cores.max(1)).max(BACKSTOP_FLOOR)
 }
 
+/// Number of CPUs available to this process according to its CPU affinity mask,
+/// falling back to `_SC_NPROCESSORS_ONLN` if `sched_getaffinity` fails (e.g.
+/// `EINVAL` on hosts with >1024 CPUs) or reports zero CPUs.
+fn available_cores() -> u64 {
+    let affinity = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let rc = libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set);
+        if rc == 0 {
+            libc::CPU_COUNT(&set)
+        } else {
+            0
+        }
+    };
+    resolve_available_cores(affinity, || unsafe {
+        libc::sysconf(libc::_SC_NPROCESSORS_ONLN)
+    })
+}
+
+fn resolve_available_cores(
+    affinity_count: c_int,
+    online_cpus: impl FnOnce() -> libc::c_long,
+) -> u64 {
+    if affinity_count > 0 {
+        affinity_count as u64
+    } else {
+        online_cpus().max(1) as u64
+    }
+}
+
+/// Earliest time the child could reach `cpu_budget_ms` across `cores` CPUs.
+/// A zero budget is checked immediately on the first supervisor tick.
+fn initial_cpu_check(start: Instant, cpu_budget_ms: u64, cores: u64) -> Instant {
+    if cpu_budget_ms == 0 {
+        start
+    } else {
+        start + cpu_backstop_timeout(cpu_budget_ms, cores)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CpuCheckOutcome {
+    Exceeded,
+    Wait(Duration),
+    Unavailable,
+}
+
+/// Check the cgroup CPU budget only when `next_check` is due; otherwise return
+/// the remaining wait until `next_check` without reading `cpu.stat`.
+fn check_cpu_budget(
+    now: Instant,
+    next_check: &mut Option<Instant>,
+    cpu_budget_ms: u64,
+    cores: u64,
+    read_cpu_ms: impl FnOnce() -> Option<u64>,
+) -> CpuCheckOutcome {
+    let Some(due) = *next_check else {
+        return CpuCheckOutcome::Unavailable;
+    };
+    if now < due {
+        return CpuCheckOutcome::Wait(due - now);
+    }
+    match read_cpu_ms() {
+        Some(used) if used > cpu_budget_ms => CpuCheckOutcome::Exceeded,
+        Some(used) => {
+            let wait = cpu_backstop_timeout(cpu_budget_ms - used, cores);
+            *next_check = Some(now + wait);
+            CpuCheckOutcome::Wait(wait)
+        }
+        None => {
+            *next_check = None;
+            CpuCheckOutcome::Unavailable
+        }
+    }
+}
+
 /// Pollable child-exit fd (Linux 5.3+).
 fn pidfd_open(pid: libc::pid_t) -> Option<c_int> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -975,12 +1050,11 @@ pub fn run(argv: &[String], spec: &SandboxSpec, limits: &Limits) -> io::Result<R
     // total instruction count and of cpu.stat catch work spread over several
     // processes or done in the kernel.
     let pidfd = pidfd_open(pid);
-    let cores = if pinned {
-        1
-    } else {
-        unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u64
-    };
+    let cores = if pinned { 1 } else { available_cores() };
     let cpu_budget_ms = limits.cpu_seconds.saturating_mul(1000);
+    let mut next_cpu_check = cg
+        .as_ref()
+        .map(|_| initial_cpu_check(start, cpu_budget_ms, cores));
 
     loop {
         let w = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
@@ -1003,17 +1077,21 @@ pub fn run(argv: &[String], spec: &SandboxSpec, limits: &Limits) -> io::Result<R
                 None => backstop = Some(NO_PIDFD_TICK), // unreadable: use the fixed tick
             }
         }
-        if let Some(used) = cg.as_ref().and_then(|c| c.cpu_ms()) {
-            if used > cpu_budget_ms {
+        let now = Instant::now();
+        match check_cpu_budget(now, &mut next_cpu_check, cpu_budget_ms, cores, || {
+            cg.as_ref().and_then(|c| c.cpu_ms())
+        }) {
+            CpuCheckOutcome::Exceeded => {
                 killed = Some("cpu");
                 kill();
                 unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
                 break;
             }
-            let t = cpu_backstop_timeout(cpu_budget_ms - used, cores);
-            backstop = Some(backstop.map_or(t, |b| b.min(t)));
+            CpuCheckOutcome::Wait(t) => {
+                backstop = Some(backstop.map_or(t, |b| b.min(t)));
+            }
+            CpuCheckOutcome::Unavailable => {}
         }
-        let now = Instant::now();
         if now >= deadline {
             killed = Some("wall");
             timed_out = true;
@@ -1322,5 +1400,82 @@ mod tests {
         assert_eq!(cpu_backstop_timeout(0, 8), BACKSTOP_FLOOR);
         // a failed sysconf (cores=0) must not divide by zero
         assert_eq!(cpu_backstop_timeout(8_000, 0), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn available_cores_uses_affinity_and_falls_back_to_online() {
+        assert_eq!(resolve_available_cores(3, || 64), 3);
+        assert_eq!(resolve_available_cores(0, || 16), 16);
+        assert_eq!(resolve_available_cores(-1, || 8), 8);
+        assert_eq!(resolve_available_cores(0, || -1), 1);
+        assert_eq!(resolve_available_cores(0, || 0), 1);
+        assert!(available_cores() >= 1);
+    }
+
+    #[test]
+    fn cpu_check_schedule_skips_reads_until_deadline() {
+        let start = Instant::now();
+        let mut next = Some(initial_cpu_check(start, 8_000, 4));
+        assert_eq!(next, Some(start + Duration::from_secs(2)));
+
+        // Before the deadline, read_cpu_ms must not be called and remaining wait is returned.
+        let mut reads = 0;
+        let outcome = check_cpu_budget(
+            start + Duration::from_millis(500),
+            &mut next,
+            8_000,
+            4,
+            || {
+                reads += 1;
+                Some(0)
+            },
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(outcome, CpuCheckOutcome::Wait(Duration::from_millis(1_500)));
+        assert_eq!(next, Some(start + Duration::from_secs(2)));
+
+        // At the deadline, read_cpu_ms runs once and schedules the next check from remaining budget.
+        let t1 = start + Duration::from_secs(2);
+        let outcome = check_cpu_budget(t1, &mut next, 8_000, 4, || {
+            reads += 1;
+            Some(4_000)
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(outcome, CpuCheckOutcome::Wait(Duration::from_secs(1)));
+        assert_eq!(next, Some(t1 + Duration::from_secs(1)));
+
+        // Exceeding the budget at the next check returns Exceeded.
+        let t2 = t1 + Duration::from_secs(1);
+        let outcome = check_cpu_budget(t2, &mut next, 8_000, 4, || {
+            reads += 1;
+            Some(8_001)
+        });
+        assert_eq!(reads, 2);
+        assert_eq!(outcome, CpuCheckOutcome::Exceeded);
+    }
+
+    #[test]
+    fn cpu_check_zero_budget_checks_immediately_and_handles_unreadable() {
+        let start = Instant::now();
+        let mut next = Some(initial_cpu_check(start, 0, 4));
+        assert_eq!(next, Some(start));
+
+        let mut reads = 0;
+        let outcome = check_cpu_budget(start, &mut next, 0, 4, || {
+            reads += 1;
+            Some(0)
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(outcome, CpuCheckOutcome::Wait(BACKSTOP_FLOOR));
+        assert_eq!(next, Some(start + BACKSTOP_FLOOR));
+
+        // If cpu.stat becomes unreadable, disable subsequent checks.
+        let outcome = check_cpu_budget(start + BACKSTOP_FLOOR, &mut next, 0, 4, || {
+            reads += 1;
+            None
+        });
+        assert_eq!(reads, 2);
+        assert_eq!(outcome, CpuCheckOutcome::Unavailable);
+        assert_eq!(next, None);
     }
 }
