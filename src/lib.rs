@@ -34,6 +34,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::raw::{c_int, c_void};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const BWRAP: &str = "/usr/bin/bwrap";
@@ -473,7 +474,7 @@ fn running_fraction(enabled: u64, running: u64) -> Option<f64> {
     (enabled > 0).then(|| running as f64 / enabled as f64)
 }
 
-/// Whether a fresh procfs can be mounted here, the way bwrap `--proc` does.
+/// Probe whether a fresh procfs can be mounted here, the way bwrap `--proc` does.
 ///
 /// A hardened container whose `/proc` has locked masking mounts refuses it
 /// (the kernel's `mount_too_revealing` check). mountinfo doesn't show which
@@ -482,7 +483,7 @@ fn running_fraction(enabled: u64, running: u64) -> Option<f64> {
 /// namespace (procfs needs one) and a mount namespace, then forks a process
 /// into the new PID namespace to attempt the mount. Both exit right away and
 /// are reaped here.
-fn fresh_proc_available() -> bool {
+fn probe_fresh_proc() -> bool {
     match unsafe { libc::fork() } {
         -1 => false, // can't probe, so fall back to the bind
         0 => {
@@ -531,6 +532,20 @@ fn fresh_proc_available() -> bool {
             libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0
         }
     }
+}
+
+fn cached_fresh_proc_available(cache: &OnceLock<bool>, probe: impl FnOnce() -> bool) -> bool {
+    *cache.get_or_init(probe)
+}
+
+/// Cached check for whether a fresh procfs can be mounted here.
+///
+/// The kernel capability is static for the lifetime of the process, so the
+/// probe runs at most once even when library callers invoke [`run`] repeatedly
+/// or concurrently under [`ProcMode::Auto`].
+fn fresh_proc_available() -> bool {
+    static FRESH_PROC_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    cached_fresh_proc_available(&FRESH_PROC_AVAILABLE, probe_fresh_proc)
 }
 
 /// The argv to exec: wrapped in bwrap when there is a box, unchanged
@@ -1322,5 +1337,61 @@ mod tests {
         assert_eq!(cpu_backstop_timeout(0, 8), BACKSTOP_FLOOR);
         // a failed sysconf (cores=0) must not divide by zero
         assert_eq!(cpu_backstop_timeout(8_000, 0), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn fresh_proc_probe_is_cached_across_repeated_and_concurrent_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        for expected in [true, false] {
+            let cache = Arc::new(OnceLock::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let threads = 8;
+            let barrier = Arc::new(Barrier::new(threads));
+
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let cache = Arc::clone(&cache);
+                    let calls = Arc::clone(&calls);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..10 {
+                            let got = cached_fresh_proc_available(&cache, || {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                expected
+                            });
+                            assert_eq!(got, expected);
+                        }
+                    })
+                })
+                .collect();
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            // Additional sequential calls reuse the cached value.
+            for _ in 0..10 {
+                let got = cached_fresh_proc_available(&cache, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    !expected
+                });
+                assert_eq!(got, expected);
+            }
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fresh_proc_available_matches_probe_and_is_consistent() {
+        let first = fresh_proc_available();
+        let probed = probe_fresh_proc();
+        assert_eq!(first, probed);
+        for _ in 0..10 {
+            assert_eq!(fresh_proc_available(), first);
+        }
     }
 }
