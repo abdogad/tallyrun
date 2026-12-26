@@ -13,8 +13,9 @@
 //! `TALLYRUN_CGROUP_DIR` or `--cgroup-dir` at it. tallyrun then only creates
 //! run cgroups there and never moves processes.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -132,6 +133,7 @@ pub struct CpuTimes {
 /// A cgroup for one run, removed on drop.
 pub struct RunCgroup {
     path: PathBuf,
+    cpu_stat: Option<File>,
 }
 
 impl RunCgroup {
@@ -146,7 +148,8 @@ impl RunCgroup {
             .map_or(0, |d| d.subsec_nanos());
         let path = base.join(format!("tr-{}-{nanos}-{seq}", std::process::id()));
         fs::create_dir(&path)?;
-        Ok(RunCgroup { path })
+        let cpu_stat = File::open(path.join("cpu.stat")).ok();
+        Ok(RunCgroup { path, cpu_stat })
     }
 
     /// Cap real RSS. swap.max goes to 0 first; otherwise the kernel swaps and
@@ -189,20 +192,43 @@ impl RunCgroup {
         fs::write(self.path.join("cgroup.procs"), pid.to_string())
     }
 
-    pub fn cpu_ms(&self) -> Option<u64> {
+    /// Read `cpu.stat` from offset 0 into a stack buffer using the cached handle,
+    /// falling back to `fs::read_to_string` if the handle is absent or the file
+    /// fills the stack buffer (e.g. extra kernel fields).
+    fn read_cpu_stat_with<T>(&self, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+        const BUF_LEN: usize = 1024;
+        if let Some(file) = &self.cpu_stat {
+            let mut buf = [0u8; BUF_LEN];
+            let n = loop {
+                match file.read_at(&mut buf, 0) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            };
+            if n < BUF_LEN {
+                let stat = std::str::from_utf8(&buf[..n]).ok()?;
+                return parse(stat);
+            }
+        }
         let stat = fs::read_to_string(self.path.join("cpu.stat")).ok()?;
-        stat_field(&stat, "usage_usec").map(|us| us / 1000)
+        parse(&stat)
+    }
+
+    pub fn cpu_ms(&self) -> Option<u64> {
+        self.read_cpu_stat_with(|stat| stat_field(stat, "usage_usec").map(|us| us / 1000))
     }
 
     /// CPU time for the tree from cpu.stat, in microseconds. `total` is the
     /// scheduler's exact runtime; the user/system split is tick-sampled and
     /// scaled by the kernel to add up to it.
     pub fn cpu_usec(&self) -> Option<CpuTimes> {
-        let stat = fs::read_to_string(self.path.join("cpu.stat")).ok()?;
-        Some(CpuTimes {
-            total: stat_field(&stat, "usage_usec")?,
-            user: stat_field(&stat, "user_usec")?,
-            system: stat_field(&stat, "system_usec")?,
+        self.read_cpu_stat_with(|stat| {
+            Some(CpuTimes {
+                total: stat_field(stat, "usage_usec")?,
+                user: stat_field(stat, "user_usec")?,
+                system: stat_field(stat, "system_usec")?,
+            })
         })
     }
 
@@ -222,6 +248,8 @@ impl RunCgroup {
 impl Drop for RunCgroup {
     fn drop(&mut self) {
         self.kill_all();
+        // Close our open cpu.stat handle before removing the cgroup directory.
+        self.cpu_stat = None;
         for _ in 0..REMOVE_RETRIES {
             match fs::remove_dir(&self.path) {
                 Ok(()) => return,
@@ -235,6 +263,18 @@ impl Drop for RunCgroup {
 mod tests {
     use super::*;
 
+    fn temp_cgroup_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "tallyrun-cg-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn stat_field_matches_whole_keys_only() {
         let stat = "usage_usec 116532\nuser_usec 110000\nsystem_usec 6532\n\
@@ -245,5 +285,82 @@ mod tests {
         // a key that is only a prefix of another line must not match it
         assert_eq!(stat_field(stat, "usage"), None);
         assert_eq!(stat_field(stat, "missing_usec"), None);
+    }
+
+    #[test]
+    fn reused_cpu_stat_handle_rereads_from_offset_zero() {
+        let dir = temp_cgroup_dir("reread");
+        let stat_path = dir.join("cpu.stat");
+        fs::write(
+            &stat_path,
+            "usage_usec 12500\nuser_usec 10000\nsystem_usec 2500\n",
+        )
+        .unwrap();
+
+        let cg = RunCgroup {
+            path: dir.clone(),
+            cpu_stat: Some(File::open(&stat_path).unwrap()),
+        };
+        assert_eq!(cg.cpu_ms(), Some(12));
+        assert_eq!(
+            cg.cpu_usec(),
+            Some(CpuTimes {
+                total: 12_500,
+                user: 10_000,
+                system: 2_500,
+            })
+        );
+
+        // Overwrite in place (same inode, like kernfs regenerating cpu.stat)
+        // and verify subsequent reads see updated values from offset 0.
+        fs::write(
+            &stat_path,
+            "usage_usec 987654\nuser_usec 900000\nsystem_usec 87654\n",
+        )
+        .unwrap();
+        assert_eq!(cg.cpu_ms(), Some(987));
+        assert_eq!(
+            cg.cpu_usec(),
+            Some(CpuTimes {
+                total: 987_654,
+                user: 900_000,
+                system: 87_654,
+            })
+        );
+
+        drop(cg);
+        // On a regular filesystem, Drop::kill_all creates `cgroup.kill` so
+        // remove_dir cannot remove the mock directory; clean it up here.
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_stat_falls_back_when_file_exceeds_stack_buffer() {
+        let dir = temp_cgroup_dir("large");
+        let stat_path = dir.join("cpu.stat");
+        let mut content = String::new();
+        for i in 0..80 {
+            content.push_str(&format!("extra_kernel_field_{i:02} 1234567890\n"));
+        }
+        content.push_str("usage_usec 456000\nuser_usec 400000\nsystem_usec 56000\n");
+        assert!(content.len() >= 1024);
+        fs::write(&stat_path, &content).unwrap();
+
+        let cg = RunCgroup {
+            path: dir.clone(),
+            cpu_stat: Some(File::open(&stat_path).unwrap()),
+        };
+        assert_eq!(cg.cpu_ms(), Some(456));
+        assert_eq!(
+            cg.cpu_usec(),
+            Some(CpuTimes {
+                total: 456_000,
+                user: 400_000,
+                system: 56_000,
+            })
+        );
+
+        drop(cg);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
